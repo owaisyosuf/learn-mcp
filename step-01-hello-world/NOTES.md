@@ -25,7 +25,7 @@ The server is built fresh for every request because one server can handle only o
 
 ## Practice
 
-Practice: not done yet (optional, not graded)
+Practice: 1 C, 2 D, 3 A, 4 A, 5 A, 6 B, 7 B, 8 A, 9 B, 10 C, 11 D, 12 C, 13 C, 14 A, 15 A
 
 ## Reflection
 
