@@ -1,6 +1,8 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
+import worker from "../src/index.ts";
 
 const PROTOCOL_VERSION = "2026-07-28";
 
@@ -14,14 +16,14 @@ const replySchema = z.object({
 	}),
 });
 
-// Sends one JSON-RPC request to the Worker and returns the parsed reply.
-async function send(
+// Builds one JSON-RPC request, the way a client sends it.
+function mcpRequest(
 	id: number,
 	method: string,
 	params: Record<string, unknown>,
 	extraHeaders: Record<string, string> = {},
-): Promise<unknown> {
-	const response = await exports.default.fetch("https://example.com/mcp", {
+) {
+	return new Request<unknown, IncomingRequestCfProperties>("https://example.com/mcp", {
 		method: "POST",
 		headers: {
 			"content-type": "application/json",
@@ -45,10 +47,21 @@ async function send(
 			},
 		}),
 	});
+}
+
+// Sends the request to the Worker and returns the raw HTTP response.
+const post = (...args: Parameters<typeof mcpRequest>): Promise<Response> =>
+	exports.default.fetch(mcpRequest(...args));
+
+// The server may answer with plain JSON or with one server-sent event.
+const parseBody = (body: string): unknown => JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body);
+
+// Sends a request that should work and returns the parsed reply.
+async function send(...args: Parameters<typeof post>): Promise<unknown> {
+	const response = await post(...args);
 	const body = await response.text();
 	expect(response.status, body).toBe(200);
-	// The server may answer with plain JSON or with one server-sent event.
-	return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body);
+	return parseBody(body);
 }
 
 async function callTool(id: number, name: string, args: Record<string, unknown>) {
@@ -304,4 +317,193 @@ it.each(DAMAGED)("explains a damaged note, and can still delete it: %s", async (
 	const deleted = await callTool(2, "delete_note", { id: UNKNOWN_ID });
 	expect(deleted.result.isError).toBeFalsy();
 	expect((await env.NOTES.list()).keys).toHaveLength(0);
+});
+
+// --- Resources: the same notes, chosen by the user or the app instead of the model ---
+
+const resourceListSchema = z.object({
+	result: z.object({ resources: z.array(z.record(z.string(), z.unknown())) }),
+});
+
+async function listResources() {
+	return resourceListSchema.parse(await send(1, "resources/list", {})).result.resources;
+}
+
+const readResource = (uri: string) => post(1, "resources/read", { uri }, { "mcp-name": uri });
+
+// Reads a resource that should fail, and returns the JSON-RPC error.
+async function readResourceError(uri: string) {
+	const reply = parseBody(await (await readResource(uri)).text());
+	return z.object({ error: z.object({ code: z.number(), message: z.string() }) }).parse(reply).error;
+}
+
+it("publishes the note://{id} address pattern", async () => {
+	expect(await send(1, "resources/templates/list", {})).toMatchObject({
+		result: { resourceTemplates: [{ name: "note", uriTemplate: "note://{id}" }] },
+	});
+});
+
+it("lists notes as resources, without their full text", async () => {
+	const id = await createNote("Ali", "SECRET-BODY");
+	const resources = await listResources();
+	expect(resources).toEqual([
+		expect.objectContaining({ uri: `note://${id}`, title: "Ali", mimeType: "text/plain" }),
+	]);
+	expect(JSON.stringify(resources)).not.toContain("SECRET-BODY");
+});
+
+it("lists only the newest 50, but an older note can still be read", async () => {
+	const oldest = await createNote("Oldest", "Still here");
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	await Promise.all(Array.from({ length: 50 }, (_, i) => createNote(`Note ${i}`, "Hi")));
+
+	const resources = await listResources();
+	expect(resources).toHaveLength(50);
+	expect(resources.map(({ uri }) => uri)).not.toContain(`note://${oldest}`);
+	expect(await (await readResource(`note://${oldest}`)).text()).toContain("Still here");
+});
+
+it("reads the full text of one note as a resource", async () => {
+	const id = await createNote("Ali", "Wants a price list on Friday.");
+	const uri = `note://${id}`;
+	const response = await readResource(uri);
+	expect(response.status).toBe(200);
+	expect(parseBody(await response.text())).toMatchObject({
+		result: {
+			contents: [
+				{
+					uri,
+					mimeType: "text/plain",
+					text: expect.stringContaining("Wants a price list on Friday."),
+				},
+			],
+		},
+	});
+});
+
+it.each([UNKNOWN_ID, "Ali"])("returns a clear error for a resource that isn't there: %s", async (id) => {
+	const error = await readResourceError(`note://${id}`);
+	expect(error.code).toBe(-32602);
+	expect(error.message).toContain("not found");
+});
+
+it("stops serving a note as a resource once it is deleted", async () => {
+	const id = await createNote("Ali", "Hi");
+	await callTool(2, "delete_note", { id });
+	expect(await listResources()).toEqual([]);
+	expect((await readResourceError(`note://${id}`)).message).toContain("not found");
+});
+
+it.each(DAMAGED)("leaves a damaged note out of the list and explains it on read: %s", async (value) => {
+	await createNote("Ali", "Hi");
+	await env.NOTES.put(`note:${UNKNOWN_ID}`, value);
+	expect((await listResources()).map(({ title }) => title)).toEqual(["Ali"]);
+	expect((await readResourceError(`note://${UNKNOWN_ID}`)).message).toContain("damaged");
+});
+
+// The bell tests call the Worker's code directly. Through exports.default every call is a
+// separate request, and the test runtime won't let one test hold a stream that another
+// request writes to. The two curl commands against `npm run dev` check that real path.
+const postDirect = async (...args: Parameters<typeof mcpRequest>): Promise<Response> =>
+	worker.fetch(mcpRequest(...args), env, createExecutionContext());
+
+// Opens a listening stream, as a client does, and returns a way to wait for the next message.
+async function listen() {
+	const response = await postDirect(99, "subscriptions/listen", {
+		notifications: { resourcesListChanged: true },
+	});
+	const reader = response.body!.getReader();
+	const nextMethod = async () => {
+		const { value } = await reader.read();
+		return z.object({ method: z.string() }).parse(parseBody(new TextDecoder().decode(value))).method;
+	};
+	// The server's first message confirms that the subscription is open.
+	expect(await nextMethod()).toBe("notifications/subscriptions/acknowledged");
+	return { nextMethod, close: () => reader.cancel() };
+}
+
+async function callToolDirect(name: string, args: Record<string, unknown>) {
+	const response = await postDirect(1, "tools/call", { name, arguments: args }, { "mcp-name": name });
+	return replySchema.parse(parseBody(await response.text()));
+}
+
+const LIST_CHANGED = "notifications/resources/list_changed";
+
+it("tells a listening client when a note is created and when it is deleted", async () => {
+	const client = await listen();
+	const created = await callToolDirect("create_note", { title: "Ali", body: "Hi" });
+	expect(await client.nextMethod()).toBe(LIST_CHANGED);
+	await callToolDirect("delete_note", { id: created.result.structuredContent?.id });
+	expect(await client.nextMethod()).toBe(LIST_CHANGED);
+	await client.close();
+});
+
+it("stays silent when nothing was deleted", async () => {
+	const client = await listen();
+	await callToolDirect("delete_note", { id: UNKNOWN_ID });
+	const next = client.nextMethod();
+	const silent = new Promise((resolve) => setTimeout(() => resolve("silent"), 200));
+	expect(await Promise.race([next, silent])).toBe("silent");
+	// A real change still arrives, so the silence above was not a broken stream.
+	await callToolDirect("create_note", { title: "Ali", body: "Hi" });
+	expect(await next).toBe(LIST_CHANGED);
+	await client.close();
+});
+
+// --- Prompt: a ready-made message the user picks ---
+
+const getPrompt = (args?: Record<string, unknown>) =>
+	post(
+		1,
+		"prompts/get",
+		{ name: "summarize_notes", ...(args && { arguments: args }) },
+		{ "mcp-name": "summarize_notes" },
+	);
+
+const promptSchema = z.object({
+	result: z.object({
+		messages: z.array(
+			z.object({ role: z.string(), content: z.object({ type: z.string(), text: z.string() }) }),
+		),
+	}),
+});
+
+async function promptText(args?: Record<string, unknown>): Promise<string> {
+	const reply = promptSchema.parse(parseBody(await (await getPrompt(args)).text()));
+	expect(reply.result.messages).toHaveLength(1);
+	expect(reply.result.messages[0]!.role).toBe("user");
+	return reply.result.messages[0]!.content.text;
+}
+
+it("offers one prompt with an optional tag", async () => {
+	expect(await send(1, "prompts/list", {})).toMatchObject({
+		result: {
+			prompts: [{ name: "summarize_notes", arguments: [{ name: "tag", required: false }] }],
+		},
+	});
+});
+
+// Apps differ in how they send a tag the user left empty.
+it.each([[undefined], [{}], [{ tag: "" }]])("asks for all notes without a tag: %j", async (args) => {
+	const text = await promptText(args);
+	expect(text).toContain("all my Stockroom notes");
+	// The message names the tools and the resource address, so the model knows how to start.
+	expect(text).toContain("list_notes");
+	expect(text).toContain("get_note");
+	expect(text).toContain("note://");
+});
+
+it("asks for one kind of note when a tag is given", async () => {
+	const text = await promptText({ tag: "call" });
+	expect(text).toContain('"call"');
+	expect(text).not.toContain("all my Stockroom notes");
+});
+
+it("refuses a tag that isn't a category, and names the ones that are", async () => {
+	const body = await (await getPrompt({ tag: "phone" })).text();
+	const { error } = z
+		.object({ error: z.object({ code: z.number(), message: z.string() }) })
+		.parse(parseBody(body));
+	expect(error.code).toBe(-32602);
+	expect(error.message).toContain("follow_up");
 });
