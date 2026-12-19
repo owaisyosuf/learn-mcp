@@ -1,0 +1,263 @@
+import { env } from "cloudflare:workers";
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+
+const CATEGORIES = ["call", "meeting", "follow_up", "general"] as const;
+
+// One schema for a stored note: it gives us the TypeScript type and the run-time check.
+const noteSchema = z.object({
+	title: z.string(),
+	body: z.string(),
+	category: z.enum(CATEGORIES),
+	created_at: z.string(),
+});
+type Note = z.infer<typeof noteSchema>;
+
+// Everything except the body. KV keeps it beside the key, so listing never reads full notes.
+const summarySchema = noteSchema.omit({ body: true });
+type NoteSummary = z.infer<typeof summarySchema>;
+
+// What the tools return: the stored fields plus the note's ID.
+const noteOutputSchema = noteSchema.extend({ id: z.string() });
+const summaryOutputSchema = summarySchema.extend({ id: z.string() });
+
+const KEY_PREFIX = "note:";
+
+// KV lists keys in alphabetical order. Counting down from a fixed number gives
+// newer notes smaller IDs, so the newest note comes first.
+function newNoteId(now: Date): string {
+	const countdown = String(9_999_999_999_999 - now.getTime()).padStart(13, "0");
+	return `${countdown}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+// The shape newNoteId makes. A title such as "Ali" is refused before the tool runs.
+const noteIdSchema = z
+	.string()
+	.regex(/^\d{13}-[0-9a-f]{8}$/, "Must be a note ID from list_notes, not a title.")
+	.describe("The note's ID, as returned by list_notes or create_note.");
+
+// An error the model can act on: what went wrong, then what to do next.
+function toolError(text: string) {
+	return { isError: true, content: [{ type: "text" as const, text }] };
+}
+
+function noteNotFound(id: string) {
+	return toolError(
+		`No note has the ID ${id}. It may have been deleted. Use list_notes to find the right ID.`,
+	);
+}
+
+// KV returns whatever was stored, so check it has the shape of a note before using it.
+async function readNote(id: string): Promise<Note | "missing" | "damaged"> {
+	const stored = await env.NOTES.get(KEY_PREFIX + id);
+	if (stored === null) return "missing";
+	try {
+		return noteSchema.parse(JSON.parse(stored));
+	} catch {
+		return "damaged";
+	}
+}
+
+// The factory: it runs once for EVERY request and returns a brand-new server.
+// The notes live in KV, not here, so any copy of the Worker can answer any call.
+function createServer(): McpServer {
+	const server = new McpServer({ name: "learn-mcp-step-02", version: "1.0.0" });
+
+	server.registerTool(
+		"create_note",
+		{
+			title: "Create note",
+			description:
+				"Save a new note in Stockroom about a customer or a task. Use this when the user wants to write down, save or remember something. Returns the new note's ID. It does not change an existing note.",
+			inputSchema: z.object({
+				title: z
+					.string()
+					.trim()
+					.min(1)
+					.max(100)
+					.describe("A short title, for example 'Ali at Karachi Foods'."),
+				body: z
+					.string()
+					.trim()
+					.min(1)
+					.max(4000)
+					.describe("The full text of the note, for example 'Wants a price list on Friday.'"),
+				category: z
+					.enum(CATEGORIES)
+					.default("general")
+					.describe(
+						"call: a phone call. meeting: a visit or meeting. follow_up: something to do later. general: anything else.",
+					),
+			}),
+			outputSchema: summaryOutputSchema,
+			// It writes, but only adds: no existing note is changed. Calling it twice makes two notes.
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: false,
+			},
+		},
+		async ({ title, body, category }) => {
+			const now = new Date();
+			const id = newNoteId(now);
+			const summary: NoteSummary = { title, category, created_at: now.toISOString() };
+			const note: Note = { ...summary, body };
+			await env.NOTES.put(KEY_PREFIX + id, JSON.stringify(note), { metadata: summary });
+			return {
+				content: [{ type: "text", text: `Saved the note "${title}" (${category}). ID: ${id}` }],
+				structuredContent: { id, ...summary },
+			};
+		},
+	);
+
+	server.registerTool(
+		"list_notes",
+		{
+			title: "List notes",
+			description:
+				"List the notes saved in Stockroom, newest first. Use this when the user wants to see their notes or find one. Returns each note's ID, title, category and date, not its full text.",
+			inputSchema: z.object({
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(50)
+					.default(20)
+					.describe("How many notes to return, from 1 to 50."),
+				cursor: z
+					.string()
+					.max(1000)
+					.optional()
+					.describe("The cursor from the previous page. Leave it out for the first page."),
+			}),
+			outputSchema: z.object({
+				notes: z.array(summaryOutputSchema),
+				next_cursor: z.string().optional(),
+				unreadable_ids: z.array(z.string()).optional(),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ limit, cursor }) => {
+			let page: KVNamespaceListResult<NoteSummary>;
+			try {
+				page = await env.NOTES.list<NoteSummary>({ prefix: KEY_PREFIX, limit, cursor });
+			} catch (error) {
+				// Without a cursor this is a real fault, not something the model can fix.
+				if (cursor === undefined) throw error;
+				return toolError(
+					"Could not read that page of notes. The cursor may be wrong or expired. Call list_notes again without a cursor to start from the first page.",
+				);
+			}
+
+			const notes: z.infer<typeof summaryOutputSchema>[] = [];
+			const unreadableIds: string[] = [];
+			for (const { name, metadata } of page.keys) {
+				const id = name.slice(KEY_PREFIX.length);
+				const summary = summarySchema.safeParse(metadata);
+				// One damaged note must not hide all the good ones.
+				if (summary.success) notes.push({ id, ...summary.data });
+				else unreadableIds.push(id);
+			}
+
+			const lines = notes.map(
+				(note) => `- ${note.title} (${note.category}, ${note.created_at}) ID: ${note.id}`,
+			);
+			if (unreadableIds.length > 0) {
+				lines.push(`Damaged notes that could not be read: ${unreadableIds.join(", ")}`);
+			}
+			if (lines.length === 0) {
+				lines.push(
+					cursor === undefined
+						? "No notes found."
+						: "No notes on this page. Call list_notes again without a cursor to start from the first page.",
+				);
+			}
+			const nextCursor = page.list_complete ? undefined : page.cursor;
+			if (nextCursor) {
+				lines.push(`More notes are available. Call again with cursor "${nextCursor}".`);
+			}
+			return {
+				content: [{ type: "text", text: lines.join("\n") }],
+				structuredContent: {
+					notes,
+					...(nextCursor && { next_cursor: nextCursor }),
+					...(unreadableIds.length > 0 && { unreadable_ids: unreadableIds }),
+				},
+			};
+		},
+	);
+
+	server.registerTool(
+		"get_note",
+		{
+			title: "Get note",
+			description:
+				"Read the full text of one Stockroom note by its ID. Use this when the user wants to open or read a specific note. If you only have a title, use list_notes to find the ID.",
+			inputSchema: z.object({ id: noteIdSchema }),
+			outputSchema: noteOutputSchema,
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ id }) => {
+			const note = await readNote(id);
+			if (note === "missing") return noteNotFound(id);
+			if (note === "damaged") {
+				return toolError(
+					`The note ${id} exists, but its saved data is damaged and can't be read. Tell the user. Trying again won't help.`,
+				);
+			}
+			return {
+				content: [
+					{
+						type: "text",
+						text: `${note.title} (${note.category}, ${note.created_at})\n\n${note.body}`,
+					},
+				],
+				structuredContent: { id, ...note },
+			};
+		},
+	);
+
+	server.registerTool(
+		"delete_note",
+		{
+			title: "Delete note",
+			description:
+				"Permanently delete one Stockroom note by its ID. Use this only when the user asks to delete or remove a specific note. It cannot be undone. If you only have a title, use list_notes to find the ID.",
+			inputSchema: z.object({ id: noteIdSchema }),
+			outputSchema: z.object({ id: z.string(), title: z.string(), deleted: z.literal(true) }),
+			// It removes data for good, so the host can ask the user first. These are hints, not locks.
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: true,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
+		},
+		async ({ id }) => {
+			// KV's delete succeeds even when the key doesn't exist, so look first.
+			const note = await readNote(id);
+			if (note === "missing") return noteNotFound(id);
+			// A damaged note can still be deleted; it just has no title to show.
+			const title = note === "damaged" ? "(damaged note)" : note.title;
+			await env.NOTES.delete(KEY_PREFIX + id);
+			return {
+				content: [{ type: "text", text: `Deleted the note "${title}". ID: ${id}` }],
+				structuredContent: { id, title, deleted: true as const },
+			};
+		},
+	);
+
+	return server;
+}
+
+// The handler: created once, when the Worker starts. It holds no request data,
+// and it answers only at /mcp, its default route.
+const handler = createMcpHandler(createServer);
+
+export default {
+	fetch(request, env, ctx) {
+		return handler(request, env, ctx);
+	},
+} satisfies ExportedHandler<Env>;
