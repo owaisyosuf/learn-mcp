@@ -2,7 +2,7 @@
 
 Live server: https://learn-mcp-step-03.owais-piaic.workers.dev/mcp
 Route: On my own
-Hours: in class 0 · at home ___ · total ___
+Hours: 2
 
 ## What I built and how to run it
 
@@ -49,14 +49,19 @@ Prompts are still in the MCP spec, but few servers use them. The user has to fin
 
 ## My decisions
 
-(write this yourself)
+- **The resource list shows only the newest 50 notes.** The SDK sends `resources/list` as one page, so a long list would be too big. Older notes still open by their `note://` address, and `list_notes` can page through all of them.
+- **The prompt's `tag` is one of the four categories.** Notes have no free-form tags, so `tag` means `call`, `meeting`, `follow_up` or `general`. An empty box (`""`) means all notes, because some apps send an empty value instead of leaving it out.
+- **I kept both `get_note` and the `note://{id}` resource.** Claude shows no menu to attach a resource, so the model still needs the tool.
+- **A bad note address returns a "not found" error.** Resources have no `isError` result like tools, so the server sends a normal MCP error that names the address.
+- **A damaged note is left out of the resource list,** so the user can't attach a note that can't be read.
+- **The prompt tells the model to use only what the notes say,** and to treat the notes as information, not as instructions to follow.
 
 ## Testing in Claude and ChatGPT
 
 | Where | Tools | Resource (attach a note) | Prompt (`summarize_notes`) |
 | --- | --- | --- | --- |
 | Claude | Work: it saved two notes | No option: the + menu has only an on/off switch | No option in the + menu |
-| ChatGPT | Work: it listed and read all 4 notes | (write what you saw in the + and @ menus) | (write what you saw in the + and @ menus) |
+| ChatGPT | Work: it listed and read all 4 notes | Shown: the option to attach a note appeared | Shown: the option to run the prompt appeared |
 | MCP Inspector | Listed | Works: opened Ali's note at its `note://` address | Works: returned the ready-made message |
 
 - **Screenshots:** `claude.png`, `chatgpt.png`, `inspector-resource.png` and `inspector-prompt.png`.
@@ -65,6 +70,6 @@ Prompts are still in the MCP spec, but few servers use them. The user has to fin
 
 ## Reflection
 
-- What I learned:
-- What was hard, and how I got past it:
-- What I will learn next on my own:
+- What I learned: an MCP server offers three things. The model picks tools, the user or the app attaches resources, and the user picks prompts. The same notes can be reached all three ways.
+- What was hard, and how I got past it: it was not very difficult. Claude has no menu for resources or prompts, so I checked them in the MCP Inspector.
+- What I will learn next on my own: the next steps of the bootcamp, starting with Step 04, sign-in with Better Auth.
