@@ -1,0 +1,9 @@
+# Copy to .dev.vars (git-ignored) for npm run dev, npm test and the migration scripts.
+# Make your own: node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+BETTER_AUTH_SECRET=replace-with-a-long-random-string
+
+# Neon: Connect > your dev branch > connection pooling off. Used by npm run dev and npm run db:migrate.
+DATABASE_URL=postgresql://neondb_owner:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Neon: Connect > the test branch. npm test migrates it and runs the database tests on it.
+TEST_DATABASE_URL=postgresql://neondb_owner:password@ep-example-test.us-east-2.aws.neon.tech/neondb?sslmode=require
