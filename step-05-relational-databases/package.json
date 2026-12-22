@@ -12,7 +12,8 @@
 		"db:migrate:local": "cf d1 migrations apply 792d5f0e-016e-46dd-8c61-188fa2aca64c --dir migrations --local",
 		"db:migrate:remote": "cf d1 migrations apply 792d5f0e-016e-46dd-8c61-188fa2aca64c --dir migrations",
 		"db:migrate": "node scripts/migrate.ts DATABASE_URL",
-		"db:migrate:test": "node scripts/migrate.ts TEST_DATABASE_URL"
+		"db:migrate:test": "node scripts/migrate.ts TEST_DATABASE_URL",
+		"db:seed": "node scripts/seed-company.ts"
 	},
 	"dependencies": {
 		"@better-auth/cimd": "1.7.31",

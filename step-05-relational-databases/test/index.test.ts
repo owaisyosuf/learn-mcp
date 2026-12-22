@@ -55,12 +55,17 @@ const toolListSchema = z.object({
 	}),
 });
 
-it("no longer offers the KV notes tools, and labels every tool it has", async () => {
+it("offers the read-only sales tools instead of the KV notes tools, and labels them", async () => {
 	const { tools } = toolListSchema.parse(await send("tools/list")).result;
 	const labels = Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations]));
 
+	// Every tool only reads: none of them can change the sales data.
+	const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 	expect(labels).toEqual({
-		list_company_members: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		describe_schema: readOnly,
+		answer_business_question: readOnly,
+		compare_designs: readOnly,
+		list_company_members: readOnly,
 	});
 	expect(tools.every((tool) => tool.outputSchema !== undefined)).toBe(true);
 });

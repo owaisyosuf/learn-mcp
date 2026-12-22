@@ -36,6 +36,9 @@ export default defineConfig({
 		// pg is an old-style (CommonJS) package that loads its files with require().
 		// The Workers test runtime can't do that file by file, so Vite bundles it first.
 		deps: { optimizer: { ssr: { enabled: true, include: ["pg"], rolldownOptions: { external: NODE_BUILT_INS } } } },
+		// The Neon branch is far away (one connection per query, across the world),
+		// so a test that runs many queries needs more than the default 5 seconds.
+		testTimeout: 30_000,
 		// Runs once in Node before any test: applies db/migrations to the test branch.
 		globalSetup: ["./test/migrate-test-db.ts"],
 		setupFiles: ["./test/apply-migrations.ts"],
