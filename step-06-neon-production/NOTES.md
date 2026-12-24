@@ -1,8 +1,8 @@
 # Step 06 notes: Production data tools on Neon
 
-Live server: TODO after the deploy (https://learn-mcp-step-06.owais-piaic.workers.dev/mcp)
+Live server: https://learn-mcp-step-06.owais-piaic.workers.dev/mcp
 Route: On my own
-Hours: TODO
+Hours: 1
 
 ## Setup
 
@@ -42,6 +42,8 @@ Every tool goes through `forTenant` (`src/db.ts`): open a transaction, `set_conf
 
 Also closed: "not found" reads the same for a missing row and another company's row; there are no `SECURITY DEFINER` functions, owner's views or materialized views the server can reach; nobody can `TRUNCATE`; and logs record a database error's code, table and constraint, never its message, which can contain a row's values.
 
+The work-checker reports "no FORCE ROW LEVEL SECURITY", because the migration writes it with two spaces (`FORCE  ROW LEVEL SECURITY`) to line up its columns. An applied migration must not be edited, so it stays. The first test in `test/data-matrix.test.ts` reads the real state from the database: enabled and forced on every table the server can reach.
+
 ### Which check catches which bug
 
 I had three bugs planted on the test branch, one at a time, and then removed.
@@ -54,12 +56,29 @@ I had three bugs planted on the test branch, one at a time, and then removed.
 
 Bug 3 is why both checks exist. The answer was still right, but only one guard was left, and nothing on the outside showed it.
 
+## Deploy
+
+- The Worker has two data bindings, `AUTH_DB` (D1) and `HYPERDRIVE`, and one secret, `BETTER_AUTH_SECRET`. It has no Neon connection string, so every order a client reads or creates goes through Hyperdrive. The Hyperdrive page in the Cloudflare dashboard shows its query metrics.
+- Before the deploy, a check of the build files found my local connector connection string in the Worker's build config. `cloudflare.config.ts` now adds it only for local runs, and the deployed build was checked to hold no connection string.
+- Without a token, `/mcp` answers 401.
+
 ## Client tests
 
-TODO after the deploy.
+I connected Claude and ChatGPT with the same account, so both work in the same company. That company was new, and so it was empty: the orders copied from step 05 belong to my step 05 company, which has another ID. I loaded the demo data into the new company with `npm run db:seed`.
+
+| Client | Prompt | Result |
+| --- | --- | --- |
+| Claude | List my 5 latest orders, then the next page | SO-1077 to SO-1073, then SO-1072 to SO-1068: nothing skipped or repeated |
+| Claude | Summarize sales by customer for 2026 | 77 orders, 924 units, 790,555 rupees, the same total as step 05 |
+| Claude | Create an order for Bilal Store: 2 Basmati Rice 5kg, 3 Daal Chana 1kg | SO-1078, 4,270 rupees |
+| ChatGPT | List my 5 latest orders, then the next page | SO-1078 (Claude's new order) to SO-1074, then SO-1073 to SO-1069 |
+| ChatGPT | Summarize sales by customer for 2026 | 78 orders, 929 units, 794,825 rupees: 790,555 plus Claude's 4,270 |
+| ChatGPT | Create an order for Ali Traders: 5 Daal Chana 1kg | SO-1079, 1,950 rupees |
+
+Checked in Neon on the `step-06` branch: both orders are there once, with the right items, today's catalog prices and my user ID in `created_by`.
 
 ## Reflection
 
-- What I learned: TODO
-- What was hard and how I got past it: TODO
-- What I will learn next on my own: TODO
+- What I learned: how Hyperdrive keeps connections to the database open and lends them to requests, and how row-level security locks each company's data inside the database.
+- What was hard and how I got past it: understanding how Hyperdrive works. I asked Claude to explain it with an everyday example.
+- What I will learn next on my own: the next steps of the bootcamp, starting with Step 07, multi-tenancy.
