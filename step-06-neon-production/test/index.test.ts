@@ -1,0 +1,79 @@
+// The MCP server itself: which tools it offers and how they are labelled.
+import { exports } from "cloudflare:workers";
+import { beforeAll, expect, it } from "vitest";
+import { z } from "zod";
+import { BASE, connectTestUser, type TestUser } from "./auth-helpers.ts";
+
+let user: TestUser;
+beforeAll(async () => {
+	user = await connectTestUser("owner@example.com");
+});
+
+const PROTOCOL_VERSION = "2026-07-28";
+
+async function send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+	const response = await exports.default.fetch(
+		new Request(`${BASE}/mcp`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${user.token}`,
+				host: new URL(BASE).host,
+				"content-type": "application/json",
+				accept: "application/json, text/event-stream",
+				"mcp-protocol-version": PROTOCOL_VERSION,
+				"mcp-method": method,
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method,
+				params: {
+					...params,
+					_meta: {
+						"io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+						"io.modelcontextprotocol/clientInfo": { name: "test", version: "1.0.0" },
+						"io.modelcontextprotocol/clientCapabilities": {},
+					},
+				},
+			}),
+		}),
+	);
+	const body = await response.text();
+	expect(response.status, body).toBe(200);
+	return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body);
+}
+
+const toolListSchema = z.object({
+	result: z.object({
+		tools: z.array(
+			z.object({
+				name: z.string(),
+				annotations: z.record(z.string(), z.unknown()).optional(),
+				outputSchema: z.unknown().optional(),
+			}),
+		),
+	}),
+});
+
+it("offers the sales tools and labels which ones write", async () => {
+	const { tools } = toolListSchema.parse(await send("tools/list")).result;
+	const labels = Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations]));
+
+	// Only create_order writes, and it only adds: it can't change or delete anything.
+	const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+	expect(labels).toEqual({
+		describe_schema: readOnly,
+		answer_business_question: readOnly,
+		compare_designs: readOnly,
+		list_orders: readOnly,
+		get_sales_summary: readOnly,
+		create_order: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		list_company_members: readOnly,
+	});
+	expect(tools.every((tool) => tool.outputSchema !== undefined)).toBe(true);
+});
+
+it("answers 404 away from /mcp and the sign-in routes", async () => {
+	const response = await exports.default.fetch(new Request(`${BASE}/notes`));
+	expect(response.status).toBe(404);
+});
