@@ -2,6 +2,7 @@
 //
 // As in sales.ts, every statement is fixed and $1 is always the signed-in user's
 // company, from the verified token. The model sends only values, never SQL.
+// Row-level security checks the company again, but every query still names it: two guards.
 import type { Client } from "pg";
 import { LINE_REVENUE } from "./sales.ts";
 
@@ -172,25 +173,14 @@ export interface CreatedOrder {
 	total: number;
 }
 
+// Runs inside forTenant's transaction: the order and all its items are saved together,
+// or, if anything here throws, not at all.
 export async function createOrder(
 	db: Client,
 	orgId: string,
 	userId: string,
 	order: NewOrder,
 ): Promise<CreatedOrder> {
-	// One transaction: the order and all its items are saved together, or not at all.
-	await db.query("BEGIN");
-	try {
-		const created = await insertOrder(db, orgId, userId, order);
-		await db.query("COMMIT");
-		return created;
-	} catch (error) {
-		await db.query("ROLLBACK").catch(() => {}); // the connection itself may be gone
-		throw error;
-	}
-}
-
-async function insertOrder(db: Client, orgId: string, userId: string, order: NewOrder): Promise<CreatedOrder> {
 	// One order at a time per company, so two people can't be given the same number.
 	// The lock ends by itself with the transaction; other companies don't wait.
 	await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6))", [`order-number:${orgId}`]);

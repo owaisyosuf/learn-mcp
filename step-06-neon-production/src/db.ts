@@ -16,6 +16,8 @@ export function strictSsl(connectionString: string): string {
 	return url.toString();
 }
 
+// Opens a connection with NO company set. For the scripts and tests only: as
+// sales_connector it sees no rows at all. Tools use forTenant, below.
 export async function withDb<T>(
 	connectionString: string,
 	work: (client: Client) => Promise<T>,
@@ -33,4 +35,45 @@ export async function withDb<T>(
 	} finally {
 		await client.end();
 	}
+}
+
+// Runs the work in one transaction that belongs to one company. set_config(..., true)
+// lasts until the transaction ends, so the company can't stay behind on a pooled
+// connection that Hyperdrive gives to somebody else next. A plain SET would.
+export async function inTenant<T>(
+	client: Client,
+	orgId: string,
+	work: (client: Client) => Promise<T>,
+): Promise<T> {
+	await client.query("BEGIN");
+	try {
+		// As a parameter, so whatever is in orgId is only ever a value, never SQL.
+		await client.query("SELECT set_config('app.tenant_id', $1, true)", [orgId]);
+		const result = await work(client);
+		await client.query("COMMIT");
+		return result;
+	} catch (error) {
+		await client.query("ROLLBACK").catch(() => {}); // the connection itself may be gone
+		throw error;
+	}
+}
+
+// Who the work is for. orgId comes from the verified token (src/identity.ts), never
+// from a tool's input.
+export interface TenantContext {
+	connectionString: string;
+	orgId: string;
+}
+
+// THE way a tool reaches the database: row-level security (migration 0007) then shows
+// it one company's rows, and all its writes are saved together or not at all.
+export function forTenant<T>(ctx: TenantContext, work: (client: Client) => Promise<T>): Promise<T> {
+	return withDb(ctx.connectionString, (client) => inTenant(client, ctx.orgId, work));
+}
+
+// Logs what went wrong without anyone's data. A Postgres error's message and detail can
+// hold a row's values ("Key (email)=(ali@...) already exists"), so they are left out.
+export function logDbError(where: string, error: unknown): void {
+	const e = error as { name?: string; code?: string; table?: string; constraint?: string };
+	console.error(where, { name: e?.name, code: e?.code, table: e?.table, constraint: e?.constraint });
 }

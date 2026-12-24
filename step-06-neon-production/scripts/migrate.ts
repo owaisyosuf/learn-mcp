@@ -11,6 +11,9 @@
 // has run, with a checksum of the file. A file that already ran is skipped. If you
 // edit a file after it ran, the checksum no longer matches and the runner stops:
 // change the schema with a NEW numbered file instead, so every database stays the same.
+//
+// Since 0007 the business tables have row-level security. A migration that changes ROWS
+// must set the company first, once per company: SELECT set_config('app.tenant_id', ..., true).
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";

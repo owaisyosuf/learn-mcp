@@ -1,0 +1,184 @@
+// THE DATA MATRIX (book lesson 19.12): act as one company against every table and every
+// tool, and find nothing of another company's.
+//
+// Alpha and Beta both have data. Everything of Beta's says SECRET. Everything here runs
+// the way the server does: as sales_connector, through the HYPERDRIVE binding.
+//
+// Each check also proves that Alpha DOES see her own rows. Without that, a server that
+// always answers "nothing" would pass.
+import { env } from "cloudflare:workers";
+import type { Client } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { copyDemoData } from "../db/seed-demo.ts";
+import { inTenant, withDb } from "../src/db.ts";
+import { BUSINESS_QUESTIONS, COMPARISONS } from "../src/sales.ts";
+import { SUMMARY_GROUPS } from "../src/orders.ts";
+import { connectTestUser, type TestUser } from "./auth-helpers.ts";
+import { call, markAsSecret, removeCompanies, textOf, toolNames } from "./mcp-helpers.ts";
+
+const hasDb = env.OWNER_DATABASE_URL !== "";
+const asConnector = <T>(work: (db: Client) => Promise<T>) => withDb(env.HYPERDRIVE.connectionString, work);
+
+// Tries one statement as a company and always undoes it. Says how it ended.
+async function attempt(db: Client, orgId: string, sql: string, params: unknown[]): Promise<string> {
+	let outcome = "";
+	await inTenant(db, orgId, async () => {
+		const { rowCount } = await db.query(sql, params);
+		outcome = `${rowCount} rows`;
+		throw new Error("undo");
+	}).catch((error: Error) => {
+		if (!outcome) outcome = error.message.includes("row-level security") ? "refused by RLS" : `other error: ${error.message}`;
+	});
+	return outcome;
+}
+
+let alpha: TestUser;
+let beta: TestUser;
+// Read from the database, not typed here, so a table added later is covered by itself.
+let tables: { name: string; writable: boolean; rls: boolean; forced: boolean }[] = [];
+
+describe.skipIf(!hasDb)("data matrix", () => {
+	beforeAll(async () => {
+		[alpha, beta] = await Promise.all([
+			connectTestUser("alpha.matrix@example.com"),
+			connectTestUser("beta.matrix@example.com"),
+		]);
+		await Promise.all(
+			[alpha, beta].map((user) => withDb(env.OWNER_DATABASE_URL, (db) => copyDemoData(db, user.orgId))),
+		);
+		await markAsSecret(beta.orgId);
+		tables = await asConnector(async (db) => {
+			const { rows } = await db.query(
+				`SELECT c.oid::regclass::text AS name, has_table_privilege(c.oid, 'UPDATE') AS writable,
+				        c.relrowsecurity AS rls, c.relforcerowsecurity AS forced
+				 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				 WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+				   AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+				 ORDER BY 1`,
+			);
+			return rows;
+		});
+	}, 60_000);
+	afterAll(async () => {
+		if (alpha && beta) await removeCompanies([alpha.orgId, beta.orgId]);
+	});
+
+	it("every table the server can reach has row-level security, enabled and forced", () => {
+		expect(tables.map((t) => t.name)).toEqual([
+			"categories", "customers", "order_items", "orders", "products", "staging.flat_sales",
+		]);
+		expect(tables.filter((t) => !t.rls || !t.forced)).toEqual([]);
+	});
+
+	it("reading: only your own rows, and none at all when no company is set", async () => {
+		await asConnector(async (db) => {
+			for (const { name } of tables) {
+				const count = async () =>
+					(await db.query<{ mine: number; others: number }>(
+						`SELECT count(*) FILTER (WHERE org_id = $1)::int AS mine,
+						        count(*) FILTER (WHERE org_id <> $1)::int AS others FROM ${name}`,
+						[alpha.orgId],
+					)).rows[0]!;
+				const asAlpha = await inTenant(db, alpha.orgId, count);
+				expect(asAlpha.mine, `${name}: Alpha's own rows`).toBeGreaterThan(0);
+				expect(asAlpha.others, `${name}: other companies' rows`).toBe(0);
+				// The same connection, after the transaction: the company must not stay behind.
+				expect(await count(), `${name}: no company set`).toEqual({ mine: 0, others: 0 });
+			}
+		});
+	});
+
+	it("writing: Alpha can't change, delete, take over or create another company's rows", async () => {
+		await asConnector(async (db) => {
+			for (const { name } of tables.filter((t) => t.writable)) {
+				const run = (sql: string, ...params: string[]) => attempt(db, alpha.orgId, sql, params);
+				expect(await run(`UPDATE ${name} SET org_id = org_id WHERE org_id = $1`, beta.orgId), name).toBe("0 rows");
+				expect(await run(`DELETE FROM ${name} WHERE org_id = $1`, beta.orgId), name).toBe("0 rows");
+				// WITH CHECK: handing one of her own rows to Beta is refused as well.
+				expect(await run(`UPDATE ${name} SET org_id = $1`, beta.orgId), name).toBe("refused by RLS");
+			}
+			const insert = "INSERT INTO categories (org_id, name) VALUES ($1, 'Planted')";
+			expect(await attempt(db, alpha.orgId, insert, [beta.orgId])).toBe("refused by RLS");
+			expect(await attempt(db, alpha.orgId, insert, [alpha.orgId])).toBe("1 rows");
+		});
+	});
+
+	it("no side door: no SECURITY DEFINER function, owner's view or materialized view", async () => {
+		const doors = await asConnector(async (db) => {
+			const { rows } = await db.query<{ door: string }>(
+				`SELECT 'function ' || p.oid::regprocedure AS door
+				 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+				 WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+				   AND has_schema_privilege(n.oid, 'USAGE') AND has_function_privilege(p.oid, 'EXECUTE')
+				 UNION ALL
+				 SELECT CASE c.relkind WHEN 'm' THEN 'materialized view ' ELSE 'view ' END || c.oid::regclass
+				 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+				   AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')
+				   AND (c.relkind = 'm' OR (c.relkind = 'v' AND NOT coalesce(c.reloptions::text ~* 'security_invoker=(true|on|1)', false)))`,
+			);
+			return rows.map((row) => row.door);
+		});
+		expect(doors).toEqual([]);
+	});
+
+	it("nobody can TRUNCATE, because row-level security doesn't apply to it", async () => {
+		const canTruncate = (db: Client) =>
+			db
+				.query<{ name: string }>("SELECT t AS name FROM unnest($1::text[]) t WHERE has_table_privilege(t, 'TRUNCATE')", [
+					tables.map((t) => t.name),
+				])
+				.then(({ rows }) => rows);
+		expect(await asConnector(canTruncate)).toEqual([]);
+		expect(await withDb(env.OWNER_DATABASE_URL, canTruncate)).toEqual([]);
+	});
+
+	it("every tool: Alpha's answers have her data and never the word SECRET", async () => {
+		const month = { from: "2026-01-01", to: "2026-12-31" };
+		// For each tool: the calls to make, and something of Alpha's that must be there.
+		const calls: Record<string, { args: Record<string, unknown>[]; mine: string }> = {
+			describe_schema: { args: [{}], mine: '"rows_in_your_company":77' },
+			answer_business_question: { args: BUSINESS_QUESTIONS.map((question) => ({ question, limit: 20 })), mine: "Ali Traders" },
+			compare_designs: { args: COMPARISONS.map((comparison) => ({ comparison })), mine: "Ali Traders" },
+			list_orders: { args: [{ limit: 50 }, { ...month, limit: 50 }, { customer: "SECRET" }, { product: "SECRET" }], mine: "SO-1077" },
+			get_sales_summary: { args: SUMMARY_GROUPS.map((group_by) => ({ group_by, limit: 50 })), mine: "790555" },
+			create_order: { args: [{ customer: "Bilal Store", items: [{ product: "Basmati Rice 5kg", quantity: 1 }] }], mine: "SO-1078" },
+			list_company_members: { args: [{}], mine: "alpha.matrix@example.com" },
+		};
+		// A new tool must be added here before the suite passes again.
+		expect(Object.keys(calls).sort()).toEqual((await toolNames(alpha)).sort());
+
+		await Promise.all(
+			Object.entries(calls)
+				.filter(([tool]) => tool !== "create_order")
+				.map(async ([tool, { args, mine }]) => {
+					const replies = [];
+					for (const input of args) replies.push(await call(alpha, tool, input));
+					const text = JSON.stringify(replies.map((reply) => reply.result));
+					expect(text, `${tool}: Alpha's own data`).toContain(mine);
+					expect(text, `${tool}: Beta's data`).not.toContain("SECRET");
+					expect(text, `${tool}: Beta's people`).not.toContain("beta.matrix");
+				}),
+		);
+		// Last, because it changes the totals checked above.
+		const created = JSON.stringify(await call(alpha, "create_order", calls.create_order!.args[0]));
+		expect(created).toContain(calls.create_order!.mine);
+		expect(created).not.toContain("SECRET");
+	}, 90_000);
+
+	it("'not found' is the same whether a row is missing or belongs to another company", async () => {
+		const items = [{ product: "Basmati Rice 5kg", quantity: 1 }];
+		const [betas, nobodys] = await Promise.all([
+			call(alpha, "create_order", { customer: "SECRET Bilal Store", items }),
+			call(alpha, "create_order", { customer: "Missing Store", items }),
+		]);
+		expect(betas.result?.isError).toBe(true);
+		expect(textOf(betas).replace("SECRET Bilal Store", "X")).toBe(textOf(nobodys).replace("Missing Store", "X"));
+
+		const order = (product: string) =>
+			call(alpha, "create_order", { customer: "Bilal Store", items: [{ product, quantity: 1 }] });
+		const [betasProduct, noProduct] = await Promise.all([order("SECRET Basmati Rice 5kg"), order("Missing Rice")]);
+		expect(betasProduct.result?.isError).toBe(true);
+		expect(textOf(betasProduct).replace("SECRET Basmati Rice 5kg", "X")).toBe(textOf(noProduct).replace("Missing Rice", "X"));
+	});
+});

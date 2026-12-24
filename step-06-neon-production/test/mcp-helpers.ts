@@ -10,7 +10,7 @@ export interface ToolReply {
 	error?: { message: string };
 }
 
-export async function call(user: TestUser, name: string, args: Record<string, unknown> = {}): Promise<ToolReply> {
+async function send(user: TestUser, method: string, params: Record<string, unknown>): Promise<unknown> {
 	const response = await exports.default.fetch(
 		new Request(`${BASE}/mcp`, {
 			method: "POST",
@@ -20,16 +20,15 @@ export async function call(user: TestUser, name: string, args: Record<string, un
 				"content-type": "application/json",
 				accept: "application/json, text/event-stream",
 				"mcp-protocol-version": PROTOCOL_VERSION,
-				"mcp-method": "tools/call",
-				"mcp-name": name,
+				"mcp-method": method,
+				...(typeof params.name === "string" && { "mcp-name": params.name }),
 			},
 			body: JSON.stringify({
 				jsonrpc: "2.0",
 				id: 1,
-				method: "tools/call",
+				method,
 				params: {
-					name,
-					arguments: args,
+					...params,
 					_meta: {
 						"io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
 						"io.modelcontextprotocol/clientInfo": { name: "test", version: "1.0.0" },
@@ -40,7 +39,15 @@ export async function call(user: TestUser, name: string, args: Record<string, un
 		}),
 	);
 	const body = await response.text();
-	return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body) as ToolReply;
+	return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body);
+}
+
+export const call = (user: TestUser, name: string, args: Record<string, unknown> = {}) =>
+	send(user, "tools/call", { name, arguments: args }) as Promise<ToolReply>;
+
+export async function toolNames(user: TestUser): Promise<string[]> {
+	const reply = (await send(user, "tools/list", {})) as { result: { tools: { name: string }[] } };
+	return reply.result.tools.map((tool) => tool.name);
 }
 
 export const rowsOf = (reply: ToolReply) => reply.result?.structuredContent?.rows as Record<string, unknown>[];
@@ -50,6 +57,24 @@ export async function removeCompanies(orgIds: string[]): Promise<void> {
 	await withDb(env.OWNER_DATABASE_URL, async (db) => {
 		for (const table of ["order_items", "orders", "products", "customers", "categories", "staging.flat_sales"]) {
 			await db.query(`DELETE FROM ${table} WHERE org_id = ANY($1)`, [orgIds]);
+		}
+	});
+}
+
+// Renames everything in a seeded company, so any of its rows showing up in somebody
+// else's answer is recognised by the word SECRET. Its amounts change too.
+export async function markAsSecret(orgId: string): Promise<void> {
+	await withDb(env.OWNER_DATABASE_URL, async (db) => {
+		for (const sql of [
+			"UPDATE categories SET name = 'SECRET ' || name WHERE org_id = $1",
+			"UPDATE customers SET name = 'SECRET ' || name, email = 'secret.' || email, city = 'SECRET ' || city WHERE org_id = $1",
+			"UPDATE products SET name = 'SECRET ' || name, list_price = list_price + 7 WHERE org_id = $1",
+			"UPDATE orders SET order_no = 'SECRET-' || order_no WHERE org_id = $1",
+			"UPDATE order_items SET unit_price = unit_price + 7 WHERE org_id = $1",
+			`UPDATE staging.flat_sales SET customer_name = 'SECRET ' || customer_name, customer_city = 'SECRET ' || customer_city,
+			 product_name = 'SECRET ' || product_name, category = 'SECRET ' || category WHERE org_id = $1`,
+		]) {
+			await db.query(sql, [orgId]);
 		}
 	});
 }

@@ -7,7 +7,7 @@
 // Uses DATABASE_URL from the environment or .dev.vars.
 import pg from "pg";
 import { copyDemoData } from "../db/seed-demo.ts";
-import { strictSsl } from "../src/db.ts";
+import { inTenant, strictSsl } from "../src/db.ts";
 import { readSetting } from "./settings.ts";
 
 const orgId = process.argv[2];
@@ -23,9 +23,8 @@ client.on("error", (error) => console.error(`database connection error: ${error.
 await client.connect();
 try {
 	await copyDemoData(client, orgId);
-	const { rows } = await client.query<{ orders: number }>(
-		"SELECT count(*)::int AS orders FROM orders WHERE org_id = $1",
-		[orgId],
+	const { rows } = await inTenant(client, orgId, (db) =>
+		db.query<{ orders: number }>("SELECT count(*)::int AS orders FROM orders WHERE org_id = $1", [orgId]),
 	);
 	console.log(`company ${orgId} on ${new URL(url).host} now has ${rows[0]!.orders} orders`);
 } finally {

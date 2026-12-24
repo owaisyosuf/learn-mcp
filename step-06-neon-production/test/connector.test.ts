@@ -2,7 +2,7 @@
 // Worker does, through the HYPERDRIVE binding, and every attempt is rolled back.
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { withDb } from "../src/db.ts";
+import { inTenant, withDb } from "../src/db.ts";
 
 const hasDb = env.OWNER_DATABASE_URL !== "";
 const TABLES = ["categories", "customers", "products", "orders", "order_items"];
@@ -10,20 +10,18 @@ const TABLES = ["categories", "customers", "products", "orders", "order_items"];
 const asConnector = <T>(work: Parameters<typeof withDb<T>>[1]) =>
 	withDb(env.HYPERDRIVE.connectionString, work);
 
-// Tries each statement and returns Postgres's error codes ("no error" if it was allowed).
+// Tries each statement as company "test-connector" and returns Postgres's error codes ("no error" if it was allowed).
 async function refusals(statements: string[]): Promise<Record<string, string>> {
 	return asConnector(async (db) => {
 		const codes: Record<string, string> = {};
 		for (const sql of statements) {
-			await db.query("BEGIN");
-			try {
+			await inTenant(db, "test-connector", async () => {
 				await db.query(sql);
 				codes[sql] = "no error";
-			} catch (error) {
-				codes[sql] = (error as { code: string }).code;
-			} finally {
-				await db.query("ROLLBACK");
-			}
+				throw new Error("allowed, now undo it");
+			}).catch((error: { code?: string }) => {
+				codes[sql] ??= error.code ?? "unknown";
+			});
 		}
 		return codes;
 	});

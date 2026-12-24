@@ -5,7 +5,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { createAuth } from "./auth.ts";
 import { type Identity, resolveIdentity } from "./identity.ts";
-import { withDb } from "./db.ts";
+import { forTenant, logDbError } from "./db.ts";
 import { consentPage, loginPage } from "./pages.ts";
 import {
 	createOrder,
@@ -45,7 +45,7 @@ function rowsAsText(rows: Row[]): string {
 
 // Neon may be asleep or unreachable. Tell the model plainly, without the details.
 function databaseError(error: unknown) {
-	console.error("sales query failed:", error);
+	logDbError("sales query failed", error);
 	return toolError(
 		"The sales database could not be reached or the query failed. Try again in a moment; if it keeps failing, tell the user the sales data is unavailable.",
 	);
@@ -93,9 +93,11 @@ const dateProblem = (input: FilterInput) =>
 function createServer(identity: Identity): McpServer {
 	const server = new McpServer({ name: "learn-mcp-step-06", version: "1.0.0" });
 
-	// Every sales tool reads with fixed SQL, scoped to this company. The company comes
-	// from the verified token (identity.orgId), never from anything the model sends.
-	const db = <T>(work: Parameters<typeof withDb<T>>[1]) => withDb(env.HYPERDRIVE.connectionString, work);
+	// Every sales tool goes through this one door: fixed SQL, in a transaction that belongs
+	// to this company. The company comes from the verified token (identity.orgId), never
+	// from anything the model sends.
+	const db = <T>(work: Parameters<typeof forTenant<T>>[1]) =>
+		forTenant({ connectionString: env.HYPERDRIVE.connectionString, orgId: identity.orgId }, work);
 
 	server.registerTool(
 		"describe_schema",
@@ -346,7 +348,7 @@ function createServer(identity: Identity): McpServer {
 				created = await db((client) => createOrder(client, identity.orgId, identity.userId, input));
 			} catch (error) {
 				if (error instanceof OrderProblem) return toolError(`${error.message} Nothing was saved.`);
-				console.error("create_order failed:", error);
+				logDbError("create_order failed", error);
 				// If the connection broke during COMMIT, we can't know. Say so, or a retry makes a duplicate.
 				return toolError(
 					"The order may not have been saved. Before trying again, use list_orders for this customer and check whether today's order is there.",

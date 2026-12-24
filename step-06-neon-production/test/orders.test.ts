@@ -5,7 +5,7 @@ import { env } from "cloudflare:workers";
 import type { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { copyDemoData, DEMO_ORG_ID } from "../db/seed-demo.ts";
-import { withDb } from "../src/db.ts";
+import { forTenant, withDb } from "../src/db.ts";
 import { createOrder, decodeCursor, encodeCursor, type OrderSummary } from "../src/orders.ts";
 import { connectTestUser, type TestUser } from "./auth-helpers.ts";
 import { call, removeCompanies, rowsOf, textOf, type ToolReply } from "./mcp-helpers.ts";
@@ -192,19 +192,18 @@ describe.skipIf(!hasDb)("create_order", () => {
 
 	it("transaction: if the items fail after the order row is written, the order is undone too", async () => {
 		const before = await orderCount(carol);
-		await withDb(env.HYPERDRIVE.connectionString, async (db) => {
+		const attempt = forTenant({ connectionString: env.HYPERDRIVE.connectionString, orgId: carol.orgId }, (db) => {
 			// The same connection, except that writing the items breaks.
 			const broken = {
 				query: (sql: string, params?: unknown[]) =>
 					sql.includes("INSERT INTO order_items") ? Promise.reject(new Error("items broke")) : db.query(sql, params),
 			} as unknown as Client;
-			await expect(
-				createOrder(broken, carol.orgId, carol.userId, {
-					customer: "Bilal Store",
-					items: [{ product: "Basmati Rice 5kg", quantity: 1 }],
-				}),
-			).rejects.toThrow("items broke");
+			return createOrder(broken, carol.orgId, carol.userId, {
+				customer: "Bilal Store",
+				items: [{ product: "Basmati Rice 5kg", quantity: 1 }],
+			});
 		});
+		await expect(attempt).rejects.toThrow("items broke");
 		expect(await orderCount(carol)).toBe(before);
 	});
 
