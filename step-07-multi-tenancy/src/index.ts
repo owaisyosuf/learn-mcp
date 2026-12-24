@@ -1,0 +1,678 @@
+import { env } from "cloudflare:workers";
+import { McpServer } from "@modelcontextprotocol/server";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+import { createAuth, ROLES } from "./auth.ts";
+import { tenantDatabase } from "./router.ts";
+import { resolveTenant, type TenantContext, type TenantResult } from "./tenant.ts";
+import { forTenant, logDbError } from "./db.ts";
+import { companiesOf, invitationsFor, inviteMember, MemberProblem, removeMember } from "./members.ts";
+import { chooseCompanyPage, consentPage, invitationsPage, loginPage } from "./pages.ts";
+import { CURRENCIES, getSettings, type Settings, settingsSchema, updateSettings } from "./settings.ts";
+import {
+	createOrder,
+	decodeCursor,
+	listOrders,
+	type OrderFilters,
+	OrderProblem,
+	salesSummary,
+	SUMMARY_GROUPS,
+} from "./orders.ts";
+import {
+	answerQuestion,
+	BUSINESS_QUESTIONS,
+	COMPARISON_MEANINGS,
+	COMPARISONS,
+	compareDesigns,
+	describeSchema,
+	QUESTION_MEANINGS,
+	type Row,
+} from "./sales.ts";
+
+// An error the model can act on: what went wrong, then what to do next.
+function toolError(text: string) {
+	return { isError: true, content: [{ type: "text" as const, text }] };
+}
+
+// What a member hears from an admin's tool. undefined means: go ahead.
+// Checked in the tool, on every call: hiding a tool from a list would not stop a direct call.
+const adminsOnly = (tenant: TenantContext, action: string) =>
+	tenant.role === "admin"
+		? undefined
+		: toolError(`Forbidden (403): only company admins can ${action}. Your role is member. Ask an admin of your company.`);
+
+const settingsAsText = (s: Settings) =>
+	`Currency: ${s.currency}\nFiscal year starts in month: ${s.fiscal_year_start_month}\nLarge sale threshold: ${s.sales_threshold ?? "not set"}`;
+
+// A database result as short text lines, for the model to read.
+function rowsAsText(rows: Row[]): string {
+	return rows
+		.map((row) =>
+			Object.entries(row)
+				.map(([key, value]) => `${key}: ${value}`)
+				.join(", "),
+		)
+		.join("\n");
+}
+
+// Neon may be asleep or unreachable. Tell the model plainly, without the details.
+function databaseError(tenant: TenantContext, error: unknown) {
+	logDbError("sales query failed", tenant, error);
+	return toolError(
+		"The sales database could not be reached or the query failed. Try again in a moment; if it keeps failing, tell the user the sales data is unavailable.",
+	);
+}
+
+const NO_DATA =
+	"Your company has no sales data yet. An admin can load the demo data with `npm run db:seed -- <org ID>` (see NOTES.md).";
+
+// A list of "name: meaning" lines, for the tools' descriptions.
+const meanings = (entries: Record<string, string>) =>
+	Object.entries(entries)
+		.map(([name, meaning]) => `${name} = ${meaning}`)
+		.join("; ");
+
+const rowSchema = z.record(z.string(), z.union([z.string(), z.number(), z.null()]));
+
+// The filters list_orders and get_sales_summary share.
+const filterInputs = {
+	from: z.iso.date().optional().describe("Only orders on or after this date, as YYYY-MM-DD."),
+	to: z.iso.date().optional().describe("Only orders on or before this date, as YYYY-MM-DD."),
+	customer: z.string().trim().min(1).max(200).optional().describe("Only customers whose name contains this text."),
+	product: z.string().trim().min(1).max(200).optional().describe("Only products whose name contains this text."),
+};
+interface FilterInput {
+	from?: string | undefined;
+	to?: string | undefined;
+	customer?: string | undefined;
+	product?: string | undefined;
+}
+const toFilters = (input: FilterInput): OrderFilters => ({
+	from: input.from ?? null,
+	to: input.to ?? null,
+	customer: input.customer ?? null,
+	product: input.product ?? null,
+});
+// YYYY-MM-DD dates compare correctly as text.
+const dateProblem = (input: FilterInput) =>
+	input.from && input.to && input.from > input.to
+		? `The range is backwards: from (${input.from}) is after to (${input.to}). Swap them and try again.`
+		: undefined;
+
+// The factory: it runs once for EVERY request and returns a brand-new server,
+// built for the tenant context ("company card") of the user who sent that request. The data lives in D1
+// and Neon, not here, so any copy of the Worker can answer any call.
+function createServer(tenant: TenantContext): McpServer {
+	const server = new McpServer({ name: "learn-mcp-step-07", version: "1.0.0" });
+
+	// Every sales tool goes through this one door: fixed SQL, in a transaction that belongs
+	// to this company, in the database the router picks for it. Both come from the tenant
+	// context, never from anything the model sends, and no tool knows which database it is.
+	const db = <T>(work: Parameters<typeof forTenant<T>>[1]) =>
+		forTenant(tenantDatabase(env, tenant), work);
+
+	server.registerTool(
+		"describe_schema",
+		{
+			title: "Describe the sales database",
+			description:
+				"Describe Stockroom's sales database: its five tables (customers, categories, products, orders, order_items), what a row of each means, their columns, primary and foreign keys and rules, and how many rows the user's company has in each. Use this when the user asks how the data is organized, what the schema or ER design is, or why it is designed this way. It returns no sales figures: use answer_business_question for those.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				tables: z.array(
+					z.object({
+						name: z.string(),
+						purpose: z.string(),
+						rows_in_your_company: z.number(),
+						columns: z.array(z.object({ name: z.string(), type: z.string(), nullable: z.boolean() })),
+						keys_and_rules: z.array(z.string()),
+					}),
+				),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async () => {
+			let tables;
+			try {
+				tables = await db((client) => describeSchema(client, tenant.orgId));
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+			const text = tables
+				.map(
+					(table) =>
+						`${table.name} (${table.rows_in_your_company} rows): ${table.purpose}\n` +
+						`  columns: ${table.columns.map((c) => `${c.name} ${c.type}`).join(", ")}\n` +
+						`  ${table.keys_and_rules.join("\n  ")}`,
+				)
+				.join("\n\n");
+			return { content: [{ type: "text", text }], structuredContent: { tables } };
+		},
+	);
+
+	server.registerTool(
+		"answer_business_question",
+		{
+			title: "Answer a sales question",
+			description: `Answer a business question about the user's company's sales from the database. Pick the question that matches what the user asked: ${meanings(QUESTION_MEANINGS)}. Amounts are in the company's currency (see get_company_settings), and revenue uses the price on each order line (the price on the day of sale). It answers only these named questions; it can't run other queries, so if none fits, say so.`,
+			inputSchema: z.object({
+				question: z.enum(BUSINESS_QUESTIONS).describe("Which question to answer."),
+				year: z
+					.number()
+					.int()
+					.min(2000)
+					.max(2100)
+					.optional()
+					.describe("Only count orders from this year, for example 2026. Leave it out for all years."),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(20)
+					.default(5)
+					.describe("How many rows for top_products, top_customers and slow_movers, from 1 to 20."),
+			}),
+			outputSchema: z.object({
+				question: z.enum(BUSINESS_QUESTIONS),
+				year: z.number().nullable(),
+				rows: z.array(rowSchema),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ question, year, limit }) => {
+			let rows: Row[];
+			try {
+				rows = await db((client) => answerQuestion(client, tenant.orgId, question, year ?? null, limit));
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+			const empty = rows.length === 0 || (question === "average_order_value" && rows[0]?.orders === 0);
+			const text = empty
+				? question === "products_never_sold"
+					? "Every product in the catalog has at least one sale."
+					: `No sales found${year ? ` in ${year}` : ""}. ${year ? "Try another year, or leave the year out." : NO_DATA}`
+				: `${question}${year ? ` (${year})` : ""}:\n${rowsAsText(rows)}`;
+			return {
+				content: [{ type: "text", text }],
+				structuredContent: { question, year: year ?? null, rows },
+			};
+		},
+	);
+
+	server.registerTool(
+		"compare_designs",
+		{
+			title: "Compare the old spreadsheet with the database",
+			description: `Run the same question against Stockroom's old flat sales spreadsheet (staging.flat_sales, one row per order line with every detail repeated) and against the normalized tables, and report the differences and the anomalies the flat design causes. Use this when the user asks why the old spreadsheet gave wrong or contradictory answers, or why the database is designed in separate tables. Comparisons: ${meanings(COMPARISON_MEANINGS)}.`,
+			inputSchema: z.object({
+				comparison: z.enum(COMPARISONS).describe("Which question to run on both designs."),
+			}),
+			outputSchema: z.object({
+				comparison: z.enum(COMPARISONS),
+				flat_spreadsheet: z.array(rowSchema),
+				normalized_tables: z.array(rowSchema),
+				differences: z.array(z.string()),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ comparison }) => {
+			let result;
+			try {
+				result = await db((client) => compareDesigns(client, tenant.orgId, comparison));
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+			const text =
+				result.flat_spreadsheet.length === 0 && result.normalized_tables.length === 0
+					? NO_DATA
+					: [
+							`Old spreadsheet:\n${rowsAsText(result.flat_spreadsheet)}`,
+							`Normalized tables:\n${rowsAsText(result.normalized_tables)}`,
+							`Differences:\n${result.differences.map((d) => `- ${d}`).join("\n") || "- none for this question"}`,
+						].join("\n\n");
+			return { content: [{ type: "text", text }], structuredContent: { comparison, ...result } };
+		},
+	);
+
+	server.registerTool(
+		"list_orders",
+		{
+			title: "List orders",
+			description:
+				"List the user's company's sales orders in Stockroom, newest first, one page at a time, with each order's number, date, customer, items and total in the company's currency (see get_company_settings). Use it when the user wants to see or look up orders, optionally by date range, customer or product. If next_cursor is not null there are more orders: call again with the same filters and that cursor, only if the user needs more. For totals use get_sales_summary instead of adding up pages.",
+			inputSchema: z.object({
+				...filterInputs,
+				limit: z.number().int().min(1).max(50).default(20).describe("Orders per page, from 1 to 50."),
+				cursor: z.string().max(100).optional().describe("next_cursor from the previous page. Leave it out for the first page."),
+			}),
+			outputSchema: z.object({
+				orders: z.array(
+					z.object({
+						order_no: z.string(),
+						order_date: z.string(),
+						customer: z.string(),
+						city: z.string(),
+						items: z.array(z.string()),
+						total: z.number(),
+					}),
+				),
+				next_cursor: z.string().nullable(),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ limit, cursor, ...input }) => {
+			const problem = dateProblem(input);
+			if (problem) return toolError(problem);
+			const after = cursor === undefined ? null : decodeCursor(cursor);
+			if (after === undefined) {
+				return toolError("That cursor is not valid. Use next_cursor exactly as the last page gave it, or leave it out to start from the first page.");
+			}
+			let page;
+			try {
+				page = await db((client) => listOrders(client, tenant.orgId, toFilters(input), after, limit));
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+			const lines = page.orders.map(
+				(o) => `${o.order_no} | ${o.order_date} | ${o.customer} (${o.city}) | ${o.items.join("; ")} | total ${o.total}`,
+			);
+			const text = lines.length
+				? `${lines.join("\n")}\n${page.next_cursor ? `More orders: call again with cursor ${page.next_cursor}` : "No more orders."}`
+				: "No orders match. Try a wider date range or a shorter part of the name.";
+			return { content: [{ type: "text", text }], structuredContent: { ...page } };
+		},
+	);
+
+	server.registerTool(
+		"get_sales_summary",
+		{
+			title: "Summarize sales",
+			description:
+				"Total the user's company's Stockroom sales by month, product or customer: number of orders, units sold and revenue in the company's currency (see get_company_settings), plus the overall total. Use it for any question about totals, trends or best sellers, optionally for a date range, a customer or a product. Months come newest first; products and customers come highest revenue first. It returns no single orders: use list_orders for those.",
+			inputSchema: z.object({
+				group_by: z.enum(SUMMARY_GROUPS).describe("What to total by."),
+				...filterInputs,
+				limit: z.number().int().min(1).max(50).default(12).describe("How many groups to return, from 1 to 50. The overall total always covers all of them."),
+			}),
+			outputSchema: z.object({
+				group_by: z.enum(SUMMARY_GROUPS),
+				rows: z.array(z.object({ name: z.string(), orders: z.number(), units: z.number(), revenue: z.number() })),
+				total: z.object({ orders: z.number(), units: z.number(), revenue: z.number() }),
+				groups_not_shown: z.number(),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ group_by, limit, ...input }) => {
+			const problem = dateProblem(input);
+			if (problem) return toolError(problem);
+			let summary;
+			try {
+				summary = await db((client) => salesSummary(client, tenant.orgId, group_by, toFilters(input), limit));
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+			const { rows, total, groups_not_shown } = summary;
+			const text = rows.length
+				? [
+						...rows.map((r) => `${r.name}: ${r.orders} orders, ${r.units} units, revenue ${r.revenue}`),
+						`Total: ${total.orders} orders, ${total.units} units, revenue ${total.revenue}`,
+						...(groups_not_shown ? [`${groups_not_shown} more not shown: raise the limit to see them.`] : []),
+					].join("\n")
+				: "No sales match. Try a wider date range or a shorter part of the name.";
+			return { content: [{ type: "text", text }], structuredContent: { group_by, ...summary } };
+		},
+	);
+
+	server.registerTool(
+		"create_order",
+		{
+			title: "Create an order",
+			description:
+				"Record a new sales order in Stockroom for an existing customer, dated today. Before calling, make sure the user has told you the customer, the products and the quantities; ask if anything is missing, never guess. The database sets the order number and copies today's catalog prices, so don't send a price. Every call creates another order: don't call it twice for one request.",
+			inputSchema: z.object({
+				customer: z.string().trim().min(1).max(200).describe("The customer's full name or email, for example Bilal Store."),
+				items: z
+					.array(
+						z.object({
+							product: z.string().trim().min(1).max(200).describe("The product's exact name, for example Basmati Rice 5kg."),
+							quantity: z.number().int().min(1).max(10_000).describe("How many units, a whole number from 1."),
+						}),
+					)
+					.min(1)
+					.max(20)
+					.describe("The products ordered, each product once."),
+			}),
+			outputSchema: z.object({
+				order_no: z.string(),
+				order_date: z.string(),
+				customer: z.string(),
+				items: z.array(
+					z.object({ product: z.string(), quantity: z.number(), unit_price: z.number(), line_total: z.number() }),
+				),
+				total: z.number(),
+			}),
+			// It writes, but only adds: nothing is changed or deleted. Calling it twice makes two orders.
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		},
+		async (input) => {
+			let created;
+			try {
+				created = await db((client) => createOrder(client, tenant.orgId, tenant.userId, input));
+			} catch (error) {
+				if (error instanceof OrderProblem) return toolError(`${error.message} Nothing was saved.`);
+				logDbError("create_order failed", tenant, error);
+				// If the connection broke during COMMIT, we can't know. Say so, or a retry makes a duplicate.
+				return toolError(
+					"The order may not have been saved. Before trying again, use list_orders for this customer and check whether today's order is there.",
+				);
+			}
+			const text = [
+				`Saved order ${created.order_no} for ${created.customer}, dated ${created.order_date}:`,
+				...created.items.map((i) => `- ${i.quantity} x ${i.product} @ ${i.unit_price} = ${i.line_total}`),
+				`Total: ${created.total}`,
+			].join("\n");
+			return { content: [{ type: "text", text }], structuredContent: { ...created } };
+		},
+	);
+
+	server.registerTool(
+		"list_company_members",
+		{
+			title: "List company members",
+			description:
+				"List the people in the user's Stockroom company, with each person's role (admin or member). Only company admins may use this. Use it when the user asks who is in their company or team.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				members: z.array(
+					z.object({ name: z.string(), email: z.string(), role: z.string() }),
+				),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async () => {
+			const refused = adminsOnly(tenant, "list company members");
+			if (refused) return refused;
+			const { results } = await env.AUTH_DB.prepare(
+				`SELECT u.name AS name, u.email AS email, m.role AS role
+				 FROM member m JOIN user u ON u.id = m.userId
+				 WHERE m.organizationId = ?1
+				 ORDER BY u.name
+				 LIMIT 100`,
+			)
+				.bind(tenant.orgId)
+				.all<{ name: string; email: string; role: string }>();
+			const lines = results.map((m) => `- ${m.name} <${m.email}> (${m.role})`);
+			return {
+				content: [{ type: "text", text: lines.join("\n") || "No members found." }],
+				structuredContent: { members: results },
+			};
+		},
+	);
+
+	server.registerTool(
+		"list_my_companies",
+		{
+			title: "List my companies",
+			description:
+				"List the Stockroom companies the user belongs to, with their role in each, and which one this connection works in. Use it when the user asks which company they are in, or wants to work in another one. No tool can change the company: the user disconnects this app, connects it again and picks the other company.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				companies: z.array(z.object({ name: z.string(), role: z.string(), current: z.boolean() })),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async () => {
+			const companies = (await companiesOf(env.AUTH_DB, tenant.userId)).map(({ id, name, role }) => ({
+				name,
+				role,
+				current: id === tenant.orgId,
+			}));
+			const lines = companies.map((c) => `- ${c.name} (${c.role})${c.current ? ", this connection" : ""}`);
+			const text = `${lines.join("\n")}\nTo work in another company, disconnect this app, connect it again and choose that company.`;
+			return { content: [{ type: "text", text }], structuredContent: { companies } };
+		},
+	);
+
+	server.registerTool(
+		"get_company_settings",
+		{
+			title: "Get company settings",
+			description:
+				"Get the settings of the user's Stockroom company: the currency its amounts are in, the month its fiscal year starts, and the order total from which a sale counts as large. Use it when the user asks about these settings, or before you name a currency or a fiscal year.",
+			inputSchema: z.object({}),
+			outputSchema: settingsSchema,
+			annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+		},
+		async () => {
+			try {
+				const settings = await getSettings(env.SETTINGS, tenant, db);
+				return { content: [{ type: "text", text: settingsAsText(settings) }], structuredContent: settings };
+			} catch (error) {
+				return databaseError(tenant, error);
+			}
+		},
+	);
+
+	server.registerTool(
+		"update_company_settings",
+		{
+			title: "Update company settings",
+			description:
+				"Change the settings of the user's Stockroom company, for everyone in it. Only company admins may use this. Send only the settings the user asked to change; the others stay as they are. Changing the currency changes the label only: no amount is converted, so tell the user that.",
+			inputSchema: z.object({
+				currency: z.enum(CURRENCIES).optional().describe("The currency the company's amounts are in, for example PKR."),
+				fiscal_year_start_month: z.number().int().min(1).max(12).optional().describe("The month the fiscal year starts, from 1 (January) to 12. July is 7."),
+				sales_threshold: z
+					.number()
+					.min(0)
+					.max(1_000_000_000)
+					.nullable()
+					.optional()
+					.describe("An order of this total or more counts as a large sale. Send null to clear it."),
+			}),
+			outputSchema: settingsSchema,
+			// It replaces the old values, so it isn't only adding. The same call twice changes nothing more.
+			annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+		},
+		async (change) => {
+			const refused = adminsOnly(tenant, "change company settings");
+			if (refused) return refused;
+			if (Object.values(change).every((value) => value === undefined)) {
+				return toolError("Nothing to change. Send at least one of currency, fiscal_year_start_month or sales_threshold.");
+			}
+			try {
+				const settings = await updateSettings(env.SETTINGS, tenant, db, change);
+				return { content: [{ type: "text", text: `Saved.\n${settingsAsText(settings)}` }], structuredContent: settings };
+			} catch (error) {
+				logDbError("update_company_settings failed", tenant, error);
+				return toolError("The settings may not have been saved. Use get_company_settings to check before trying again.");
+			}
+		},
+	);
+
+	server.registerTool(
+		"invite_member",
+		{
+			title: "Invite someone to the company",
+			description:
+				"Invite a person to the user's Stockroom company by email. Only company admins may use this. Make sure the user gave you the exact email and wants this person to see the company's data; ask which role if they didn't say. No email is sent: give the user the link in the answer to pass on. The person signs in there with that same email and accepts.",
+			inputSchema: z.object({
+				email: z.email().max(254).describe("The person's email address, exactly as the user gave it."),
+				role: z.enum(ROLES).default("member").describe("member can use the sales tools. admin can also change settings and members."),
+			}),
+			outputSchema: z.object({ email: z.string(), role: z.enum(ROLES), accept_at: z.string(), expires_at: z.string() }),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+		},
+		async ({ email, role }) => {
+			const refused = adminsOnly(tenant, "invite people");
+			if (refused) return refused;
+			try {
+				const { expiresAt } = await inviteMember(auth, tenant, { email, role });
+				const invitation = {
+					email: email.toLowerCase(),
+					role,
+					accept_at: `${env.BETTER_AUTH_URL}/invitations`,
+					expires_at: expiresAt.toISOString(),
+				};
+				const text = `Invited ${invitation.email} as ${role}, until ${invitation.expires_at}. No email was sent. Ask them to open ${invitation.accept_at}, sign in with that email and accept.`;
+				return { content: [{ type: "text", text }], structuredContent: invitation };
+			} catch (error) {
+				return memberError(tenant, "invite_member failed", error);
+			}
+		},
+	);
+
+	server.registerTool(
+		"remove_member",
+		{
+			title: "Remove someone from the company",
+			description:
+				"Remove a person from the user's Stockroom company, or cancel an invitation they haven't accepted. Only company admins may use this. They lose access on their very next call, and need a new invitation to come back. Confirm the exact email with the user first. If you don't know it, use list_company_members.",
+			inputSchema: z.object({
+				email: z.email().max(254).describe("The email of the person to remove."),
+			}),
+			outputSchema: z.object({ email: z.string(), result: z.enum(["member_removed", "invitation_canceled"]) }),
+			annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+		},
+		async ({ email }) => {
+			const refused = adminsOnly(tenant, "remove people");
+			if (refused) return refused;
+			try {
+				const { wasMember } = await removeMember(auth, tenant, { email });
+				const address = email.toLowerCase();
+				return {
+					content: [
+						{
+							type: "text",
+							text: wasMember
+								? `Removed ${address}. They have no access to this company from their next call on.`
+								: `Canceled the invitation for ${address}.`,
+						},
+					],
+					structuredContent: { email: address, result: wasMember ? ("member_removed" as const) : ("invitation_canceled" as const) },
+				};
+			} catch (error) {
+				return memberError(tenant, "remove_member failed", error);
+			}
+		},
+	);
+
+	return server;
+}
+
+function memberError(tenant: TenantContext, where: string, error: unknown) {
+	if (error instanceof MemberProblem) return toolError(`${error.message} Nothing was changed.`);
+	logDbError(where, tenant, error);
+	return toolError("That may not have been saved. Use list_company_members to check before trying again.");
+}
+
+// The handler: created once, when the Worker starts. It holds no request data,
+// and it answers only at /mcp, its default route. For each request it builds a server for the tenant the guard below attached.
+const handler = createMcpHandler(({ authInfo }) => {
+	const tenant = authInfo?.extra?.tenant as TenantContext | undefined;
+	// The guard always attaches one; without it, refuse rather than serve anyone's data.
+	if (!tenant) throw new Error("No verified tenant for this request.");
+	return createServer(tenant);
+});
+
+// The sign-in server, also created once. It keeps nothing about a request in
+// memory: users, sessions and clients are all read from D1 on each request.
+const auth = createAuth({
+	database: env.AUTH_DB,
+	baseURL: env.BETTER_AUTH_URL,
+	secret: env.BETTER_AUTH_SECRET,
+});
+
+// The guard in front of /mcp. requireMcpAuth checks the token's signature against
+// our own keys, its expiry, its issuer, and that its audience is THIS /mcp. With no
+// token, or a bad one, it answers 401 with a WWW-Authenticate header that points the
+// client to /.well-known/oauth-protected-resource, which starts the sign-in.
+const guardedMcp = requireMcpAuth(
+	auth,
+	async (request, claims) => {
+		let result: TenantResult;
+		try {
+			result = await resolveTenant(env, claims);
+		} catch (error) {
+			// Without the membership and the tenants list we can't know whose data this is: stop.
+			logDbError("tenant lookup failed", { orgId: String(claims.org_id), userId: String(claims.sub) }, error);
+			return Response.json(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: { code: -32000, message: "Your company could not be looked up right now. Try again in a moment." },
+				},
+				{ status: 503 },
+			);
+		}
+		if (!result.ok) {
+			// Signed in, but not (or no longer) a member of the company in the token.
+			return Response.json(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: {
+						code: -32003,
+						message:
+							result.reason === "not_a_member"
+								? "Forbidden: you are no longer a member of this company. Reconnect to choose another."
+								: "Forbidden: this token has no company. Disconnect and connect again.",
+					},
+				},
+				{ status: 403 },
+			);
+		}
+		return handler.fetch(request, {
+			authInfo: {
+				token: request.headers.get("authorization")?.slice("Bearer ".length) ?? "",
+				clientId: String(claims.azp ?? claims.client_id ?? ""),
+				scopes: typeof claims.scope === "string" ? claims.scope.split(" ") : [],
+				...(claims.exp !== undefined && { expiresAt: claims.exp }),
+				resource: new URL(`${env.BETTER_AUTH_URL}/mcp`),
+				extra: { tenant: result.tenant },
+			},
+		});
+	},
+	{
+		resource: `${env.BETTER_AUTH_URL}/mcp`,
+		issuer: `${env.BETTER_AUTH_URL}/api/auth`,
+	},
+);
+
+// The pages that depend on who is signed in to this site (the browser's session cookie).
+async function signedInPage(request: Request, pathname: string): Promise<Response> {
+	const session = await auth.api.getSession({ headers: request.headers });
+	if (!session) {
+		// Keep the signed OAuth query, so the sign-in that brought them here carries on.
+		const query = pathname === "/invitations" ? "?next=invitations" : new URL(request.url).search;
+		return new Response(null, { status: 302, headers: { location: `/login${query}` } });
+	}
+	const { user } = session;
+	if (pathname === "/invitations") {
+		return invitationsPage(user.email, user.emailVerified ? await invitationsFor(env.AUTH_DB, user.email) : undefined);
+	}
+	const companies = await companiesOf(env.AUTH_DB, user.id);
+	if (pathname === "/choose-company") return chooseCompanyPage(companies);
+	const active = (session.session as { activeOrganizationId?: string | null }).activeOrganizationId;
+	return consentPage(companies.find(({ id }) => id === active) ?? (companies.length === 1 ? companies[0] : undefined));
+}
+
+const SIGNED_IN_PAGES = ["/choose-company", "/consent", "/invitations"];
+
+export default {
+	fetch(request) {
+		const { pathname } = new URL(request.url);
+
+		// Better Auth: sign-up, sign-in, the OAuth endpoints and the JWKS keys,
+		// plus the /.well-known discovery documents clients read after a 401.
+		if (pathname.startsWith("/api/auth/") || pathname.startsWith("/.well-known/")) {
+			return auth.handler(request);
+		}
+		if (pathname === "/login" && request.method === "GET") return loginPage();
+		if (SIGNED_IN_PAGES.includes(pathname) && request.method === "GET") return signedInPage(request, pathname);
+		if (pathname === "/mcp") return guardedMcp(request);
+
+		return new Response("Not Found", { status: 404 });
+	},
+} satisfies ExportedHandler<Env>;
