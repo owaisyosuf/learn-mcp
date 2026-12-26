@@ -1,0 +1,31 @@
+# Copy to .dev.vars (git-ignored) for npm run dev, npm test and the migration scripts.
+# Make your own: node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+BETTER_AUTH_SECRET=replace-with-a-long-random-string
+
+# Neon: Connect > the step-08-dev branch > connection pooling off. The owner: used by npm run db:migrate and db:seed only.
+DATABASE_URL=postgresql://neondb_owner:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Neon: Connect > the step-08-test branch. npm test migrates it and runs the database tests on it.
+TEST_DATABASE_URL=postgresql://neondb_owner:password@ep-example-test.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Neon: Connect > the step-08 branch (production). Only for running migrations before a deploy.
+STEP08_DATABASE_URL=postgresql://neondb_owner:password@ep-example-prod.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Neon: project learn-mcp-enterprise, the enterprise company's own database. Branch step-08-test:
+ENTERPRISE_TEST_DATABASE_URL=postgresql://neondb_owner:password@ep-example-ent-test.us-east-2.aws.neon.tech/neondb?sslmode=require
+# ...and its live branch, step-08:
+ENTERPRISE_STEP08_DATABASE_URL=postgresql://neondb_owner:password@ep-example-ent.us-east-2.aws.neon.tech/neondb?sslmode=require
+
+# Written for you by `npm run db:connector`: the limited role the server logs in as.
+CONNECTOR_DATABASE_URL=postgresql://sales_connector:password@ep-example.us-east-2.aws.neon.tech/neondb?sslmode=require
+CONNECTOR_TEST_DATABASE_URL=postgresql://sales_connector:password@ep-example-test.us-east-2.aws.neon.tech/neondb?sslmode=require
+CONNECTOR_ENTERPRISE_TEST_DATABASE_URL=postgresql://sales_connector:password@ep-example-ent-test.us-east-2.aws.neon.tech/neondb?sslmode=require
+# Only for creating the two Hyperdrive configs, which then keep them.
+CONNECTOR_STEP08_PASSWORD=password
+CONNECTOR_ENTERPRISE_STEP08_PASSWORD=password
+
+# Cloudflare: My Profile > API Tokens > the "Workers AI" template. For npm run embed only. Not named
+# CLOUDFLARE_API_TOKEN, because cf would use a token with that name for deploys too.
+WORKERS_AI_API_TOKEN=replace-with-your-token
+# Your Cloudflare account ID (npx cf accounts list). Not a secret.
+WORKERS_AI_ACCOUNT_ID=replace-with-your-account-id

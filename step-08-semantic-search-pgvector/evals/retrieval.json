@@ -1,0 +1,20 @@
+{
+	"minimum": {
+		"@cf/baai/bge-m3": { "found": 10, "abstained": 2 },
+		"test-words-v1": { "found": 9, "abstained": 2 }
+	},
+	"questions": [
+		{ "company": "ali", "question": "Can I give a new customer 15% off?", "expect": "discounts.md:4" },
+		{ "company": "ali", "question": "A shop opened the box and wants to send it back. Is that allowed?", "expect": "returns.md:4" },
+		{ "company": "ali", "question": "How many days does a shop have to pay its invoice?", "expect": "credit-terms.md:4" },
+		{ "company": "ali", "question": "The goods arrived broken. How quickly must the shop tell us?", "expect": "returns.md:5" },
+		{ "company": "ali", "question": "A customer wants a bigger discount than I am allowed to give. Who can approve it?", "expect": "discounts.md:5" },
+		{ "company": "ali", "question": "How many days of annual leave do staff get?", "expect": "abstain" },
+		{ "company": "hina", "question": "What is the most I can take off an order?", "expect": "discounts.md:3" },
+		{ "company": "hina", "question": "How much money can an approved shop owe us?", "expect": "credit-terms.md:4" },
+		{ "company": "hina", "question": "What does it cost a shop to pay late?", "expect": "credit-terms.md:5" },
+		{ "company": "hina", "question": "How long does a refund take?", "expect": "returns.md:6" },
+		{ "company": "hina", "question": "Can a shop bring back an opened packet of daal?", "expect": "returns.md:4" },
+		{ "company": "hina", "question": "Which courier company delivers our orders?", "expect": "abstain" }
+	]
+}

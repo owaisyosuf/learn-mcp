@@ -2,7 +2,7 @@
 
 Live server: https://learn-mcp-step-07.owais-piaic.workers.dev/mcp
 Route: On my own
-Hours: TODO
+Hours: 1
 
 The design, the rules and the proof table are in [TENANCY.md](TENANCY.md). These notes are about building and testing it.
 

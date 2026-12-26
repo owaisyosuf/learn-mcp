@@ -1,0 +1,48 @@
+# Checks step 8 on every push that changes it: types, tests, and whether the policy search
+# still finds the right rules. It needs no secrets: the test embedder stands in for the real
+# model, and Postgres runs inside this job and is thrown away with it.
+name: step-08
+
+on:
+  push:
+    paths: ["step-08-semantic-search-pgvector/**", ".github/workflows/step-08.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: step-08-semantic-search-pgvector
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18
+        env:
+          POSTGRES_PASSWORD: only-for-this-job
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: step-08-semantic-search-pgvector/package.json
+          cache: npm
+          cache-dependency-path: step-08-semantic-search-pgvector/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      # Tests that need a Neon branch skip themselves here. They run on your computer: npm test.
+      - run: npm test
+      - name: Build an empty database with the migrations
+        env:
+          DATABASE_URL: postgresql://postgres:only-for-this-job@localhost:5432/postgres
+        run: |
+          npm run db:migrate
+          psql "$DATABASE_URL" -c "ALTER ROLE sales_connector LOGIN PASSWORD 'only-for-this-job'"
+      - name: Measure the policy search (fails if it got worse)
+        env:
+          CONNECTOR_DATABASE_URL: postgresql://sales_connector:only-for-this-job@localhost:5432/postgres
+        run: npm run eval:retrieval -- --test
