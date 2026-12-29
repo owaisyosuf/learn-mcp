@@ -1,0 +1,21 @@
+:root { --bar: light-dark(#257de0, #338ced); }
+.total { margin-top: 10px; font-size: 24px; font-weight: 600; }
+
+/* Months: columns on one baseline. 40px at the left is for the scale. */
+.plot { position: relative; display: flex; height: 180px; margin: 10px 0 40px 44px; }
+.grid { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); }
+.grid span { position: absolute; right: 100%; margin-right: 6px; transform: translateY(-50%); color: var(--muted); font-size: 11px; }
+.slot { position: relative; flex: 1; min-width: 26px; display: flex; align-items: flex-end; justify-content: center; }
+.column { width: 60%; max-width: 24px; border-radius: 4px 4px 0 0; background: var(--bar); z-index: 1; }
+.slot[data-picked="true"] { background: var(--soft); }
+.month { position: absolute; top: 100%; padding-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.3; text-align: center; }
+main .scroll:has(.plot) { overflow-y: hidden; padding-top: 8px; }
+
+/* Products and customers: a name, a number and a lying bar. */
+.bars { margin: 12px 0; padding: 0; list-style: none; }
+.bars li { margin-bottom: 10px; }
+.bars .bar { flex-wrap: nowrap; }
+.lying { height: 10px; min-width: 2px; margin-top: 3px; border-radius: 0 4px 4px 0; background: var(--bar); }
+
+/* Windows high-contrast mode removes background colours; keep the bars visible. */
+@media (forced-colors: active) { .column, .lying { background: CanvasText; forced-color-adjust: none; } }
