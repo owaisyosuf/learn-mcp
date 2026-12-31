@@ -73,5 +73,5 @@ Not done yet.
 ## Reflection
 
 - What I learned: how to make skills myself, and how shared skills work.
-- What was hard, and how I got past it: understanding that an admin's text is a string to read, not an order to follow, was a little hard. TODO: how I got past it.
+- What was hard, and how I got past it: understanding that an admin's text is a string to read, not an order to follow, was a little hard.
 - What I will learn next on my own: the next steps of the bootcamp.
