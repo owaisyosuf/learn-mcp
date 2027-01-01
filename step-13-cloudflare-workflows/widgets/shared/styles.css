@@ -1,0 +1,45 @@
+/* Colours and fonts come from the AI app. The second value is used if it sends none:
+   light-dark() picks one by the app's light or dark theme. */
+:root {
+	color-scheme: light dark;
+	--text: var(--color-text-primary, light-dark(#1a1a19, #f2f1ec));
+	--muted: var(--color-text-secondary, light-dark(#5c5b57, #b5b3aa));
+	--line: var(--color-border-secondary, light-dark(#dddbd3, #45443f));
+	--soft: var(--color-background-secondary, light-dark(#f5f4ef, #2d2c29));
+	--danger: var(--color-text-danger, light-dark(#a32020, #ff9d94));
+	--ring: var(--color-ring-primary, light-dark(#2b62c4, #8ab4ff));
+	--radius: var(--border-radius-md, 8px);
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	background: transparent;
+	color: var(--text);
+	font: 14px/1.45 var(--font-sans, system-ui, sans-serif);
+}
+main { padding: 12px; }
+h1 { margin: 0; font-size: 16px; font-weight: 600; }
+p { margin: 0; }
+.muted { color: var(--muted); font-size: 12px; }
+.problem { color: var(--danger); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+button {
+	min-height: 36px;
+	padding: 6px 14px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	background: var(--soft);
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.scroll { overflow-x: auto; margin: 10px 0; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+thead th { color: var(--muted); font-size: 12px; font-weight: 500; }
+tbody th { font-weight: 600; }
+.number { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+.empty { margin-top: 12px; }
