@@ -1,0 +1,24 @@
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.field { display: block; margin-top: 12px; color: var(--muted); font-size: 12px; }
+select, input {
+	display: block;
+	width: 100%;
+	min-height: 36px;
+	margin-top: 4px;
+	padding: 6px 8px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	background: var(--color-background-primary, light-dark(#ffffff, #262523));
+	color: var(--text);
+	font: inherit;
+	font-size: 14px;
+}
+.line { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.product { flex: 1 1 200px; min-width: 0; }
+.quantity { width: 90px; }
+fieldset > button { margin-top: 12px; }
+.end { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.sum { font-size: 16px; font-weight: 600; }
+/* The main button swaps text and background colours, so it stands out in every theme. */
+.main { border-color: var(--text); background: var(--text); color: light-dark(#ffffff, #1a1a19); }
+.problem { margin-top: 8px; }
